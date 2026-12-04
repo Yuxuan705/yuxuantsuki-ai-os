@@ -1,0 +1,1039 @@
+-- ============================================================================
+-- YUXUANTSUKI AI OS — Supabase PostgreSQL Initial Schema (26 Core Tables)
+-- Phase 1 Step 3: Schema, RLS Policies, Views & Atomic RPCs
+--
+-- Global Rules:
+-- 1. All Primary Keys: UUID DEFAULT gen_random_uuid()
+-- 2. All Monetary Columns: NUMERIC(12, 2), Default Currency: MYR
+-- 3. All Timestamps: TIMESTAMPTZ (stored in UTC; displayed in Asia/Kuala_Lumpur)
+-- 4. Full Row Level Security (RLS) scoped to auth.uid()
+-- ============================================================================
+
+CREATE EXTENSION IF NOT EXISTS "pgcrypto";
+
+-- Shared updated_at trigger function
+CREATE OR REPLACE FUNCTION public.handle_updated_at()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  NEW.updated_at = now();
+  RETURN NEW;
+END;
+$$;
+
+-- ============================================================================
+-- DOMAIN 1: User & AI Governance (7 Tables)
+-- ============================================================================
+
+-- 1. profiles
+CREATE TABLE IF NOT EXISTS public.profiles (
+  id UUID PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+  display_name TEXT,
+  business_name TEXT NOT NULL DEFAULT 'YUXUANTSUKI',
+  timezone TEXT NOT NULL DEFAULT 'Asia/Kuala_Lumpur',
+  currency TEXT NOT NULL DEFAULT 'MYR',
+  preferences JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TRIGGER set_profiles_updated_at
+  BEFORE UPDATE ON public.profiles
+  FOR EACH ROW EXECUTE FUNCTION public.handle_updated_at();
+
+-- 2. chat_sessions
+CREATE TABLE IF NOT EXISTS public.chat_sessions (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  title TEXT NOT NULL DEFAULT 'New Session',
+  mode TEXT NOT NULL DEFAULT 'auto' CHECK (
+    mode IN ('auto', 'content', 'finance', 'brand', 'product', 'analytics', 'planning')
+  ),
+  is_archived BOOLEAN NOT NULL DEFAULT false,
+  metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TRIGGER set_chat_sessions_updated_at
+  BEFORE UPDATE ON public.chat_sessions
+  FOR EACH ROW EXECUTE FUNCTION public.handle_updated_at();
+
+-- 3. approvals (referenced by chat_messages, created before chat_messages)
+CREATE TABLE IF NOT EXISTS public.approvals (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  session_id UUID REFERENCES public.chat_sessions(id) ON DELETE SET NULL,
+  requested_by_agent TEXT NOT NULL,
+  action_type TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+  status TEXT NOT NULL DEFAULT 'PENDING' CHECK (
+    status IN ('PENDING', 'APPROVED', 'REJECTED', 'EXECUTED')
+  ),
+  decision_note TEXT,
+  reviewed_at TIMESTAMPTZ,
+  executed_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TRIGGER set_approvals_updated_at
+  BEFORE UPDATE ON public.approvals
+  FOR EACH ROW EXECUTE FUNCTION public.handle_updated_at();
+
+-- 4. chat_messages
+CREATE TABLE IF NOT EXISTS public.chat_messages (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  session_id UUID NOT NULL REFERENCES public.chat_sessions(id) ON DELETE CASCADE,
+  user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'system', 'tool')),
+  agent_id TEXT NOT NULL DEFAULT 'main',
+  content TEXT NOT NULL,
+  attachment_urls JSONB NOT NULL DEFAULT '[]'::jsonb,
+  approval_id UUID REFERENCES public.approvals(id) ON DELETE SET NULL,
+  execution_status TEXT NOT NULL DEFAULT 'COMPLETED' CHECK (
+    execution_status IN ('PENDING', 'RUNNING', 'COMPLETED', 'FAILED', 'AWAITING_APPROVAL')
+  ),
+  metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 5. agent_tasks
+CREATE TABLE IF NOT EXISTS public.agent_tasks (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  session_id UUID NOT NULL REFERENCES public.chat_sessions(id) ON DELETE CASCADE,
+  message_id UUID REFERENCES public.chat_messages(id) ON DELETE SET NULL,
+  assigned_agent TEXT NOT NULL CHECK (
+    assigned_agent IN ('content', 'finance', 'brand', 'product', 'analytics', 'planning')
+  ),
+  instruction TEXT NOT NULL,
+  parameters JSONB NOT NULL DEFAULT '{}'::jsonb,
+  status TEXT NOT NULL DEFAULT 'PENDING' CHECK (
+    status IN ('PENDING', 'RUNNING', 'COMPLETED', 'FAILED', 'AWAITING_APPROVAL')
+  ),
+  result_summary TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TRIGGER set_agent_tasks_updated_at
+  BEFORE UPDATE ON public.agent_tasks
+  FOR EACH ROW EXECUTE FUNCTION public.handle_updated_at();
+
+-- 6. agent_runs
+CREATE TABLE IF NOT EXISTS public.agent_runs (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  task_id UUID REFERENCES public.agent_tasks(id) ON DELETE CASCADE,
+  session_id UUID NOT NULL REFERENCES public.chat_sessions(id) ON DELETE CASCADE,
+  agent_id TEXT NOT NULL CHECK (
+    agent_id IN ('main', 'content', 'finance', 'brand', 'product', 'analytics', 'planning', 'reviewer')
+  ),
+  input_payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+  output_payload JSONB,
+  reviewer_decision TEXT CHECK (reviewer_decision IN ('PASS', 'REJECT')),
+  reviewer_feedback JSONB,
+  retry_count INTEGER NOT NULL DEFAULT 0 CHECK (retry_count BETWEEN 0 AND 2),
+  prompt_tokens INTEGER NOT NULL DEFAULT 0,
+  completion_tokens INTEGER NOT NULL DEFAULT 0,
+  total_tokens INTEGER NOT NULL DEFAULT 0,
+  latency_ms INTEGER,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 7. audit_logs (Immutable audit trail)
+CREATE TABLE IF NOT EXISTS public.audit_logs (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  actor_type TEXT NOT NULL DEFAULT 'USER' CHECK (actor_type IN ('USER', 'AGENT', 'SYSTEM')),
+  actor_id TEXT NOT NULL,
+  action TEXT NOT NULL,
+  entity_table TEXT NOT NULL,
+  entity_id UUID,
+  before_state JSONB,
+  after_state JSONB,
+  approval_id UUID REFERENCES public.approvals(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- ============================================================================
+-- DOMAIN 2: Brand & Creative Assets (3 Tables)
+-- ============================================================================
+
+-- 8. brand_profiles
+CREATE TABLE IF NOT EXISTS public.brand_profiles (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  brand_name TEXT NOT NULL DEFAULT 'YUXUANTSUKI',
+  core_positioning TEXT,
+  brand_voice JSONB NOT NULL DEFAULT '{}'::jsonb,
+  color_palette JSONB NOT NULL DEFAULT '[]'::jsonb,
+  typography JSONB NOT NULL DEFAULT '{}'::jsonb,
+  is_active BOOLEAN NOT NULL DEFAULT true,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TRIGGER set_brand_profiles_updated_at
+  BEFORE UPDATE ON public.brand_profiles
+  FOR EACH ROW EXECUTE FUNCTION public.handle_updated_at();
+
+-- 9. knowledge_documents
+CREATE TABLE IF NOT EXISTS public.knowledge_documents (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  brand_profile_id UUID REFERENCES public.brand_profiles(id) ON DELETE SET NULL,
+  doc_type TEXT NOT NULL CHECK (
+    doc_type IN ('brand_manual', 'muki_character_bible', 'creative_guide', 'sop', 'other')
+  ),
+  title TEXT NOT NULL,
+  content TEXT NOT NULL,
+  tags TEXT[] NOT NULL DEFAULT '{}',
+  version INTEGER NOT NULL DEFAULT 1,
+  is_active BOOLEAN NOT NULL DEFAULT true,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TRIGGER set_knowledge_documents_updated_at
+  BEFORE UPDATE ON public.knowledge_documents
+  FOR EACH ROW EXECUTE FUNCTION public.handle_updated_at();
+
+-- 10. brand_assets
+CREATE TABLE IF NOT EXISTS public.brand_assets (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  brand_profile_id UUID REFERENCES public.brand_profiles(id) ON DELETE SET NULL,
+  asset_category TEXT NOT NULL CHECK (
+    asset_category IN ('logo', 'muki_artwork', 'packaging_design', 'typography', 'template', 'other')
+  ),
+  title TEXT NOT NULL,
+  storage_bucket TEXT NOT NULL DEFAULT 'brand-assets',
+  storage_path TEXT NOT NULL,
+  public_url TEXT,
+  metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TRIGGER set_brand_assets_updated_at
+  BEFORE UPDATE ON public.brand_assets
+  FOR EACH ROW EXECUTE FUNCTION public.handle_updated_at();
+
+-- ============================================================================
+-- DOMAIN 3: Products, Supply Chain & Inventory Ledger (7 Tables)
+-- ============================================================================
+
+-- 11. suppliers
+CREATE TABLE IF NOT EXISTS public.suppliers (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  contact_person TEXT,
+  contact_info JSONB NOT NULL DEFAULT '{}'::jsonb,
+  moq INTEGER NOT NULL DEFAULT 1 CHECK (moq >= 0),
+  lead_time_days INTEGER NOT NULL DEFAULT 7 CHECK (lead_time_days >= 0),
+  notes TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TRIGGER set_suppliers_updated_at
+  BEFORE UPDATE ON public.suppliers
+  FOR EACH ROW EXECUTE FUNCTION public.handle_updated_at();
+
+-- 12. products
+CREATE TABLE IF NOT EXISTS public.products (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  supplier_id UUID REFERENCES public.suppliers(id) ON DELETE SET NULL,
+  sku TEXT NOT NULL,
+  name TEXT NOT NULL,
+  category TEXT NOT NULL,
+  retail_price NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+  currency TEXT NOT NULL DEFAULT 'MYR',
+  low_stock_threshold INTEGER NOT NULL DEFAULT 5 CHECK (low_stock_threshold >= 0),
+  status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (
+    status IN ('CONCEPT', 'SAMPLING', 'ACTIVE', 'PAUSED', 'DISCONTINUED', 'ARCHIVED')
+  ),
+  metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (user_id, sku)
+);
+
+CREATE TRIGGER set_products_updated_at
+  BEFORE UPDATE ON public.products
+  FOR EACH ROW EXECUTE FUNCTION public.handle_updated_at();
+
+-- 13. product_costs
+CREATE TABLE IF NOT EXISTS public.product_costs (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  product_id UUID NOT NULL REFERENCES public.products(id) ON DELETE CASCADE,
+  unit_cost NUMERIC(12, 2) NOT NULL CHECK (unit_cost >= 0),
+  packaging_cost NUMERIC(12, 2) NOT NULL DEFAULT 0.00 CHECK (packaging_cost >= 0),
+  currency TEXT NOT NULL DEFAULT 'MYR',
+  effective_from TIMESTAMPTZ NOT NULL DEFAULT now(),
+  notes TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 14. product_bundles
+CREATE TABLE IF NOT EXISTS public.product_bundles (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  bundle_sku TEXT NOT NULL,
+  bundle_name TEXT NOT NULL,
+  bundle_price NUMERIC(12, 2) NOT NULL CHECK (bundle_price >= 0),
+  currency TEXT NOT NULL DEFAULT 'MYR',
+  is_active BOOLEAN NOT NULL DEFAULT true,
+  description TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (user_id, bundle_sku)
+);
+
+CREATE TRIGGER set_product_bundles_updated_at
+  BEFORE UPDATE ON public.product_bundles
+  FOR EACH ROW EXECUTE FUNCTION public.handle_updated_at();
+
+-- 15. product_bundle_items (BOM)
+CREATE TABLE IF NOT EXISTS public.product_bundle_items (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  bundle_id UUID NOT NULL REFERENCES public.product_bundles(id) ON DELETE CASCADE,
+  product_id UUID NOT NULL REFERENCES public.products(id) ON DELETE RESTRICT,
+  quantity INTEGER NOT NULL CHECK (quantity > 0),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (bundle_id, product_id)
+);
+
+-- 16. inventory_locations
+CREATE TABLE IF NOT EXISTS public.inventory_locations (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  location_type TEXT NOT NULL DEFAULT 'STUDIO' CHECK (
+    location_type IN ('STUDIO', 'POPUP_KIT', 'WAREHOUSE', 'OTHER')
+  ),
+  is_default BOOLEAN NOT NULL DEFAULT false,
+  notes TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (user_id, name)
+);
+
+CREATE TRIGGER set_inventory_locations_updated_at
+  BEFORE UPDATE ON public.inventory_locations
+  FOR EACH ROW EXECUTE FUNCTION public.handle_updated_at();
+
+-- 17. inventory_movements (Single Source of Truth Inventory Ledger)
+CREATE TABLE IF NOT EXISTS public.inventory_movements (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  product_id UUID NOT NULL REFERENCES public.products(id) ON DELETE RESTRICT,
+  location_id UUID NOT NULL REFERENCES public.inventory_locations(id) ON DELETE RESTRICT,
+  movement_type TEXT NOT NULL CHECK (
+    movement_type IN ('PURCHASE_IN', 'SALE_OUT', 'BUNDLE_OUT', 'ADJUSTMENT', 'REVERSAL')
+  ),
+  quantity_delta INTEGER NOT NULL CHECK (quantity_delta <> 0),
+  reference_type TEXT,
+  reference_id UUID,
+  approval_id UUID REFERENCES public.approvals(id) ON DELETE SET NULL,
+  notes TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- ============================================================================
+-- DOMAIN 4: Sales, Purchases & Finance (5 Tables)
+-- ============================================================================
+
+-- 18. sales
+CREATE TABLE IF NOT EXISTS public.sales (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  order_number TEXT NOT NULL,
+  channel TEXT NOT NULL DEFAULT 'DIRECT',
+  location_id UUID NOT NULL REFERENCES public.inventory_locations(id) ON DELETE RESTRICT,
+  total_amount NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+  total_cost NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+  gross_profit NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+  currency TEXT NOT NULL DEFAULT 'MYR',
+  status TEXT NOT NULL DEFAULT 'COMPLETED' CHECK (status IN ('COMPLETED', 'REVERSED')),
+  approval_id UUID REFERENCES public.approvals(id) ON DELETE SET NULL,
+  sold_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  reversed_at TIMESTAMPTZ,
+  reversal_reason TEXT,
+  notes TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (user_id, order_number)
+);
+
+-- 19. sale_items (Immutable point-in-time price & cost snapshot)
+CREATE TABLE IF NOT EXISTS public.sale_items (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  sale_id UUID NOT NULL REFERENCES public.sales(id) ON DELETE CASCADE,
+  item_type TEXT NOT NULL CHECK (item_type IN ('PRODUCT', 'BUNDLE')),
+  product_id UUID REFERENCES public.products(id) ON DELETE RESTRICT,
+  bundle_id UUID REFERENCES public.product_bundles(id) ON DELETE RESTRICT,
+  snapshot_product_name TEXT NOT NULL,
+  snapshot_sku TEXT NOT NULL,
+  snapshot_unit_price NUMERIC(12, 2) NOT NULL,
+  snapshot_unit_cost NUMERIC(12, 2) NOT NULL,
+  quantity INTEGER NOT NULL CHECK (quantity > 0),
+  subtotal NUMERIC(12, 2) NOT NULL,
+  total_cost NUMERIC(12, 2) NOT NULL,
+  currency TEXT NOT NULL DEFAULT 'MYR',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CHECK (
+    (item_type = 'PRODUCT' AND product_id IS NOT NULL AND bundle_id IS NULL)
+    OR
+    (item_type = 'BUNDLE' AND bundle_id IS NOT NULL AND product_id IS NULL)
+  )
+);
+
+-- 20. purchases (Inventory procurement, separated from operating expenses)
+CREATE TABLE IF NOT EXISTS public.purchases (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  supplier_id UUID REFERENCES public.suppliers(id) ON DELETE SET NULL,
+  location_id UUID NOT NULL REFERENCES public.inventory_locations(id) ON DELETE RESTRICT,
+  purchase_number TEXT NOT NULL,
+  total_amount NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+  currency TEXT NOT NULL DEFAULT 'MYR',
+  status TEXT NOT NULL DEFAULT 'ORDERED' CHECK (
+    status IN ('DRAFT', 'ORDERED', 'RECEIVED', 'CANCELLED')
+  ),
+  approval_id UUID REFERENCES public.approvals(id) ON DELETE SET NULL,
+  purchased_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  received_at TIMESTAMPTZ,
+  notes TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (user_id, purchase_number)
+);
+
+CREATE TRIGGER set_purchases_updated_at
+  BEFORE UPDATE ON public.purchases
+  FOR EACH ROW EXECUTE FUNCTION public.handle_updated_at();
+
+-- 21. purchase_items
+CREATE TABLE IF NOT EXISTS public.purchase_items (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  purchase_id UUID NOT NULL REFERENCES public.purchases(id) ON DELETE CASCADE,
+  product_id UUID NOT NULL REFERENCES public.products(id) ON DELETE RESTRICT,
+  quantity INTEGER NOT NULL CHECK (quantity > 0),
+  unit_cost NUMERIC(12, 2) NOT NULL CHECK (unit_cost >= 0),
+  subtotal NUMERIC(12, 2) NOT NULL,
+  currency TEXT NOT NULL DEFAULT 'MYR',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 22. expenses (Daily operating expenses, strictly separate from inventory purchases)
+CREATE TABLE IF NOT EXISTS public.expenses (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  category TEXT NOT NULL CHECK (
+    category IN ('SOFTWARE', 'PACKAGING', 'MARKETING', 'BOOTH_RENTAL', 'SHIPPING', 'UTILITIES', 'OTHER')
+  ),
+  vendor_name TEXT,
+  description TEXT NOT NULL,
+  amount NUMERIC(12, 2) NOT NULL CHECK (amount >= 0),
+  currency TEXT NOT NULL DEFAULT 'MYR',
+  incurred_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  receipt_url TEXT,
+  status TEXT NOT NULL DEFAULT 'RECORDED' CHECK (status IN ('RECORDED', 'REVERSED')),
+  approval_id UUID REFERENCES public.approvals(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- ============================================================================
+-- DOMAIN 5: Content & Marketing Execution (4 Tables)
+-- ============================================================================
+
+-- 23. content_projects
+CREATE TABLE IF NOT EXISTS public.content_projects (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  campaign_goal TEXT,
+  status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('PLANNING', 'ACTIVE', 'COMPLETED', 'ARCHIVED')),
+  start_date DATE,
+  end_date DATE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TRIGGER set_content_projects_updated_at
+  BEFORE UPDATE ON public.content_projects
+  FOR EACH ROW EXECUTE FUNCTION public.handle_updated_at();
+
+-- 24. content_assets
+CREATE TABLE IF NOT EXISTS public.content_assets (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  project_id UUID REFERENCES public.content_projects(id) ON DELETE SET NULL,
+  asset_type TEXT NOT NULL CHECK (
+    asset_type IN ('SCRIPT', 'STORYBOARD', 'CAPCUT_CHECKLIST', 'COVER_IMAGE', 'RAW_VIDEO', 'OTHER')
+  ),
+  title TEXT NOT NULL,
+  body TEXT,
+  storage_url TEXT,
+  metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TRIGGER set_content_assets_updated_at
+  BEFORE UPDATE ON public.content_assets
+  FOR EACH ROW EXECUTE FUNCTION public.handle_updated_at();
+
+-- 25. content_posts
+CREATE TABLE IF NOT EXISTS public.content_posts (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  project_id UUID REFERENCES public.content_projects(id) ON DELETE SET NULL,
+  platform TEXT NOT NULL CHECK (platform IN ('INSTAGRAM_REELS', 'INSTAGRAM_CAROUSEL', 'INSTAGRAM_STORY', 'TIKTOK')),
+  title TEXT NOT NULL,
+  caption TEXT,
+  hashtags TEXT[] NOT NULL DEFAULT '{}',
+  status TEXT NOT NULL DEFAULT 'IDEA' CHECK (
+    status IN ('IDEA', 'DRAFT', 'PENDING_APPROVAL', 'SCHEDULED', 'PUBLISHED')
+  ),
+  approval_id UUID REFERENCES public.approvals(id) ON DELETE SET NULL,
+  scheduled_at TIMESTAMPTZ,
+  published_at TIMESTAMPTZ,
+  external_url TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TRIGGER set_content_posts_updated_at
+  BEFORE UPDATE ON public.content_posts
+  FOR EACH ROW EXECUTE FUNCTION public.handle_updated_at();
+
+-- 26. content_metrics
+CREATE TABLE IF NOT EXISTS public.content_metrics (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  post_id UUID NOT NULL REFERENCES public.content_posts(id) ON DELETE CASCADE,
+  views INTEGER NOT NULL DEFAULT 0 CHECK (views >= 0),
+  likes INTEGER NOT NULL DEFAULT 0 CHECK (likes >= 0),
+  comments INTEGER NOT NULL DEFAULT 0 CHECK (comments >= 0),
+  saves INTEGER NOT NULL DEFAULT 0 CHECK (saves >= 0),
+  shares INTEGER NOT NULL DEFAULT 0 CHECK (shares >= 0),
+  conversion_notes TEXT,
+  recorded_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- ============================================================================
+-- INDEXES FOR CORE QUERIES
+-- ============================================================================
+
+CREATE INDEX IF NOT EXISTS idx_chat_messages_session_id ON public.chat_messages(session_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_approvals_user_status ON public.approvals(user_id, status);
+CREATE INDEX IF NOT EXISTS idx_inventory_movements_lookup ON public.inventory_movements(user_id, product_id, location_id);
+CREATE INDEX IF NOT EXISTS idx_sales_user_sold_at ON public.sales(user_id, sold_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sale_items_sale_id ON public.sale_items(sale_id);
+CREATE INDEX IF NOT EXISTS idx_expenses_user_incurred_at ON public.expenses(user_id, incurred_at DESC);
+CREATE INDEX IF NOT EXISTS idx_content_posts_user_status ON public.content_posts(user_id, status, scheduled_at);
+
+-- ============================================================================
+-- ROW LEVEL SECURITY (RLS) — ALL 26 TABLES
+-- ============================================================================
+
+ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.chat_sessions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.chat_messages ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.agent_tasks ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.agent_runs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.approvals ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.audit_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.brand_profiles ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.knowledge_documents ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.brand_assets ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.suppliers ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.products ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.product_costs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.product_bundles ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.product_bundle_items ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.inventory_locations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.inventory_movements ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.sales ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.sale_items ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.purchases ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.purchase_items ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.expenses ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.content_projects ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.content_assets ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.content_posts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.content_metrics ENABLE ROW LEVEL SECURITY;
+
+-- profiles policy (id = auth.uid())
+CREATE POLICY "profiles_owner_all" ON public.profiles
+  FOR ALL USING (auth.uid() = id) WITH CHECK (auth.uid() = id);
+
+-- Helper block for all user_id-owned tables
+DO $$
+DECLARE
+  tbl TEXT;
+  user_tables TEXT[] := ARRAY[
+    'chat_sessions',
+    'chat_messages',
+    'agent_tasks',
+    'agent_runs',
+    'approvals',
+    'audit_logs',
+    'brand_profiles',
+    'knowledge_documents',
+    'brand_assets',
+    'suppliers',
+    'products',
+    'product_costs',
+    'product_bundles',
+    'product_bundle_items',
+    'inventory_locations',
+    'inventory_movements',
+    'sales',
+    'sale_items',
+    'purchases',
+    'purchase_items',
+    'expenses',
+    'content_projects',
+    'content_assets',
+    'content_posts',
+    'content_metrics'
+  ];
+BEGIN
+  FOREACH tbl IN ARRAY user_tables LOOP
+    EXECUTE format(
+      'CREATE POLICY %I ON public.%I FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);',
+      tbl || '_owner_all',
+      tbl
+    );
+  END LOOP;
+END $$;
+
+-- ============================================================================
+-- REAL-TIME INVENTORY VIEW
+-- ============================================================================
+
+CREATE OR REPLACE VIEW public.v_current_inventory
+WITH (security_invoker = true) AS
+SELECT
+  p.user_id,
+  p.id AS product_id,
+  p.sku,
+  p.name AS product_name,
+  p.low_stock_threshold,
+  l.id AS location_id,
+  l.name AS location_name,
+  COALESCE(SUM(im.quantity_delta), 0)::INTEGER AS current_quantity,
+  MAX(im.created_at) AS last_movement_at
+FROM public.products p
+CROSS JOIN public.inventory_locations l
+LEFT JOIN public.inventory_movements im
+  ON im.product_id = p.id
+  AND im.location_id = l.id
+  AND im.user_id = p.user_id
+WHERE p.user_id = l.user_id
+GROUP BY
+  p.user_id,
+  p.id,
+  p.sku,
+  p.name,
+  p.low_stock_threshold,
+  l.id,
+  l.name;
+
+-- ============================================================================
+-- ATOMIC SALE TRANSACTION RPC: create_sale_atomic
+-- ============================================================================
+
+CREATE OR REPLACE FUNCTION public.create_sale_atomic(
+  p_user_id UUID,
+  p_location_id UUID,
+  p_channel TEXT,
+  p_items JSONB,
+  p_approval_id UUID DEFAULT NULL,
+  p_notes TEXT DEFAULT NULL,
+  p_sold_at TIMESTAMPTZ DEFAULT now()
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_sale_id UUID := gen_random_uuid();
+  v_order_number TEXT;
+  v_total_amount NUMERIC(12, 2) := 0.00;
+  v_total_cost NUMERIC(12, 2) := 0.00;
+  v_item JSONB;
+  v_item_type TEXT;
+  v_qty INTEGER;
+  v_product RECORD;
+  v_bundle RECORD;
+  v_bom RECORD;
+  v_req RECORD;
+  v_available_qty INTEGER;
+  v_unit_price NUMERIC(12, 2);
+  v_unit_cost NUMERIC(12, 2);
+  v_item_subtotal NUMERIC(12, 2);
+  v_item_cost NUMERIC(12, 2);
+  v_bundle_unit_cost NUMERIC(12, 2);
+BEGIN
+  IF auth.uid() IS NOT NULL AND auth.uid() <> p_user_id THEN
+    RAISE EXCEPTION 'Unauthorized user context';
+  END IF;
+
+  IF p_items IS NULL OR jsonb_typeof(p_items) <> 'array' OR jsonb_array_length(p_items) = 0 THEN
+    RAISE EXCEPTION 'Sale items must be a non-empty JSON array';
+  END IF;
+
+  -- Verify location ownership
+  IF NOT EXISTS (
+    SELECT 1 FROM public.inventory_locations
+    WHERE id = p_location_id AND user_id = p_user_id
+  ) THEN
+    RAISE EXCEPTION 'Invalid inventory location %', p_location_id;
+  END IF;
+
+  -- Temporary table to aggregate required product quantities (expanding bundles)
+  CREATE TEMP TABLE tmp_required_stock (
+    product_id UUID PRIMARY KEY,
+    required_qty INTEGER NOT NULL
+  ) ON COMMIT DROP;
+
+  FOR v_item IN SELECT * FROM jsonb_array_elements(p_items)
+  LOOP
+    v_item_type := upper(COALESCE(v_item->>'item_type', ''));
+    v_qty := (v_item->>'quantity')::INTEGER;
+
+    IF v_qty IS NULL OR v_qty <= 0 THEN
+      RAISE EXCEPTION 'Each sale item must have a positive quantity';
+    END IF;
+
+    IF v_item_type = 'PRODUCT' THEN
+      INSERT INTO tmp_required_stock (product_id, required_qty)
+      VALUES ((v_item->>'product_id')::UUID, v_qty)
+      ON CONFLICT (product_id) DO UPDATE
+        SET required_qty = tmp_required_stock.required_qty + EXCLUDED.required_qty;
+
+    ELSIF v_item_type = 'BUNDLE' THEN
+      IF NOT EXISTS (
+        SELECT 1 FROM public.product_bundles
+        WHERE id = (v_item->>'bundle_id')::UUID AND user_id = p_user_id
+      ) THEN
+        RAISE EXCEPTION 'Bundle not found: %', v_item->>'bundle_id';
+      END IF;
+
+      IF NOT EXISTS (
+        SELECT 1 FROM public.product_bundle_items
+        WHERE bundle_id = (v_item->>'bundle_id')::UUID AND user_id = p_user_id
+      ) THEN
+        RAISE EXCEPTION 'Bundle % has no BOM items', v_item->>'bundle_id';
+      END IF;
+
+      FOR v_bom IN
+        SELECT product_id, quantity
+        FROM public.product_bundle_items
+        WHERE bundle_id = (v_item->>'bundle_id')::UUID AND user_id = p_user_id
+      LOOP
+        INSERT INTO tmp_required_stock (product_id, required_qty)
+        VALUES (v_bom.product_id, v_bom.quantity * v_qty)
+        ON CONFLICT (product_id) DO UPDATE
+          SET required_qty = tmp_required_stock.required_qty + EXCLUDED.required_qty;
+      END LOOP;
+
+    ELSE
+      RAISE EXCEPTION 'Unsupported item_type: %', v_item_type;
+    END IF;
+  END LOOP;
+
+  -- Lock product rows (FOR UPDATE) and validate real-time stock from inventory_movements
+  FOR v_req IN
+    SELECT t.product_id, t.required_qty
+    FROM tmp_required_stock t
+    ORDER BY t.product_id
+  LOOP
+    SELECT id, sku, name INTO v_product
+    FROM public.products
+    WHERE id = v_req.product_id AND user_id = p_user_id
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Product not found: %', v_req.product_id;
+    END IF;
+
+    SELECT COALESCE(SUM(quantity_delta), 0)::INTEGER INTO v_available_qty
+    FROM public.inventory_movements
+    WHERE user_id = p_user_id
+      AND product_id = v_req.product_id
+      AND location_id = p_location_id;
+
+    IF v_available_qty < v_req.required_qty THEN
+      RAISE EXCEPTION 'Insufficient inventory for SKU % (%): available %, required %',
+        v_product.sku, v_product.name, v_available_qty, v_req.required_qty;
+    END IF;
+  END LOOP;
+
+  v_order_number := 'ORD-' ||
+    to_char(p_sold_at AT TIME ZONE 'Asia/Kuala_Lumpur', 'YYYYMMDD-HH24MISS') ||
+    '-' || upper(substr(v_sale_id::TEXT, 1, 4));
+
+  -- Insert sales header first (totals updated after item snapshots)
+  INSERT INTO public.sales (
+    id, user_id, order_number, channel, location_id,
+    total_amount, total_cost, gross_profit, currency,
+    status, approval_id, sold_at, notes
+  )
+  VALUES (
+    v_sale_id, p_user_id, v_order_number, COALESCE(p_channel, 'DIRECT'), p_location_id,
+    0.00, 0.00, 0.00, 'MYR',
+    'COMPLETED', p_approval_id, p_sold_at, p_notes
+  );
+
+  -- Insert sale_items snapshots & inventory_movements
+  FOR v_item IN SELECT * FROM jsonb_array_elements(p_items)
+  LOOP
+    v_item_type := upper(v_item->>'item_type');
+    v_qty := (v_item->>'quantity')::INTEGER;
+
+    IF v_item_type = 'PRODUCT' THEN
+      SELECT id, sku, name, retail_price INTO v_product
+      FROM public.products
+      WHERE id = (v_item->>'product_id')::UUID AND user_id = p_user_id;
+
+      SELECT COALESCE((
+        SELECT (pc.unit_cost + pc.packaging_cost)
+        FROM public.product_costs pc
+        WHERE pc.product_id = v_product.id AND pc.user_id = p_user_id
+        ORDER BY pc.effective_from DESC, pc.created_at DESC
+        LIMIT 1
+      ), 0.00) INTO v_unit_cost;
+
+      v_unit_price := COALESCE((v_item->>'unit_price')::NUMERIC(12, 2), v_product.retail_price);
+      v_item_subtotal := round(v_unit_price * v_qty, 2);
+      v_item_cost := round(v_unit_cost * v_qty, 2);
+
+      INSERT INTO public.sale_items (
+        user_id, sale_id, item_type, product_id, bundle_id,
+        snapshot_product_name, snapshot_sku,
+        snapshot_unit_price, snapshot_unit_cost,
+        quantity, subtotal, total_cost, currency
+      )
+      VALUES (
+        p_user_id, v_sale_id, 'PRODUCT', v_product.id, NULL,
+        v_product.name, v_product.sku,
+        v_unit_price, v_unit_cost,
+        v_qty, v_item_subtotal, v_item_cost, 'MYR'
+      );
+
+      INSERT INTO public.inventory_movements (
+        user_id, product_id, location_id, movement_type,
+        quantity_delta, reference_type, reference_id, approval_id, notes
+      )
+      VALUES (
+        p_user_id, v_product.id, p_location_id, 'SALE_OUT',
+        -v_qty, 'SALE', v_sale_id, p_approval_id,
+        'Sale order ' || v_order_number
+      );
+
+      v_total_amount := v_total_amount + v_item_subtotal;
+      v_total_cost := v_total_cost + v_item_cost;
+
+    ELSIF v_item_type = 'BUNDLE' THEN
+      SELECT id, bundle_sku, bundle_name, bundle_price INTO v_bundle
+      FROM public.product_bundles
+      WHERE id = (v_item->>'bundle_id')::UUID AND user_id = p_user_id;
+
+      v_bundle_unit_cost := 0.00;
+
+      FOR v_bom IN
+        SELECT pbi.product_id, pbi.quantity
+        FROM public.product_bundle_items pbi
+        WHERE pbi.bundle_id = v_bundle.id AND pbi.user_id = p_user_id
+      LOOP
+        SELECT COALESCE((
+          SELECT (pc.unit_cost + pc.packaging_cost)
+          FROM public.product_costs pc
+          WHERE pc.product_id = v_bom.product_id AND pc.user_id = p_user_id
+          ORDER BY pc.effective_from DESC, pc.created_at DESC
+          LIMIT 1
+        ), 0.00) INTO v_unit_cost;
+
+        v_bundle_unit_cost := v_bundle_unit_cost + (v_unit_cost * v_bom.quantity);
+
+        INSERT INTO public.inventory_movements (
+          user_id, product_id, location_id, movement_type,
+          quantity_delta, reference_type, reference_id, approval_id, notes
+        )
+        VALUES (
+          p_user_id, v_bom.product_id, p_location_id, 'BUNDLE_OUT',
+          -(v_bom.quantity * v_qty), 'SALE', v_sale_id, p_approval_id,
+          'Bundle ' || v_bundle.bundle_sku || ' in order ' || v_order_number
+        );
+      END LOOP;
+
+      v_unit_price := COALESCE((v_item->>'unit_price')::NUMERIC(12, 2), v_bundle.bundle_price);
+      v_item_subtotal := round(v_unit_price * v_qty, 2);
+      v_item_cost := round(v_bundle_unit_cost * v_qty, 2);
+
+      INSERT INTO public.sale_items (
+        user_id, sale_id, item_type, product_id, bundle_id,
+        snapshot_product_name, snapshot_sku,
+        snapshot_unit_price, snapshot_unit_cost,
+        quantity, subtotal, total_cost, currency
+      )
+      VALUES (
+        p_user_id, v_sale_id, 'BUNDLE', NULL, v_bundle.id,
+        v_bundle.bundle_name, v_bundle.bundle_sku,
+        v_unit_price, round(v_bundle_unit_cost, 2),
+        v_qty, v_item_subtotal, v_item_cost, 'MYR'
+      );
+
+      v_total_amount := v_total_amount + v_item_subtotal;
+      v_total_cost := v_total_cost + v_item_cost;
+    END IF;
+  END LOOP;
+
+  -- Finalize sales header totals
+  UPDATE public.sales
+  SET
+    total_amount = round(v_total_amount, 2),
+    total_cost = round(v_total_cost, 2),
+    gross_profit = round(v_total_amount - v_total_cost, 2)
+  WHERE id = v_sale_id;
+
+  IF p_approval_id IS NOT NULL THEN
+    UPDATE public.approvals
+    SET status = 'EXECUTED', executed_at = now()
+    WHERE id = p_approval_id AND user_id = p_user_id;
+  END IF;
+
+  INSERT INTO public.audit_logs (
+    user_id, actor_type, actor_id, action, entity_table, entity_id,
+    after_state, approval_id
+  )
+  VALUES (
+    p_user_id, 'USER', p_user_id::TEXT, 'CREATE_SALE_ATOMIC', 'sales', v_sale_id,
+    jsonb_build_object(
+      'order_number', v_order_number,
+      'total_amount', round(v_total_amount, 2),
+      'total_cost', round(v_total_cost, 2),
+      'gross_profit', round(v_total_amount - v_total_cost, 2),
+      'currency', 'MYR'
+    ),
+    p_approval_id
+  );
+
+  RETURN jsonb_build_object(
+    'sale_id', v_sale_id,
+    'order_number', v_order_number,
+    'total_amount', round(v_total_amount, 2),
+    'total_cost', round(v_total_cost, 2),
+    'gross_profit', round(v_total_amount - v_total_cost, 2),
+    'currency', 'MYR',
+    'status', 'COMPLETED'
+  );
+END;
+$$;
+
+-- ============================================================================
+-- ATOMIC SALE REVERSAL RPC: reverse_sale_atomic
+-- ============================================================================
+
+CREATE OR REPLACE FUNCTION public.reverse_sale_atomic(
+  p_user_id UUID,
+  p_sale_id UUID,
+  p_reason TEXT,
+  p_approval_id UUID DEFAULT NULL
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_sale RECORD;
+  v_mov RECORD;
+  v_restored_count INTEGER := 0;
+BEGIN
+  IF auth.uid() IS NOT NULL AND auth.uid() <> p_user_id THEN
+    RAISE EXCEPTION 'Unauthorized user context';
+  END IF;
+
+  SELECT * INTO v_sale
+  FROM public.sales
+  WHERE id = p_sale_id AND user_id = p_user_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Sale not found: %', p_sale_id;
+  END IF;
+
+  IF v_sale.status = 'REVERSED' THEN
+    RAISE EXCEPTION 'Sale % is already reversed', v_sale.order_number;
+  END IF;
+
+  UPDATE public.sales
+  SET
+    status = 'REVERSED',
+    reversed_at = now(),
+    reversal_reason = COALESCE(NULLIF(trim(p_reason), ''), 'Manual reversal')
+  WHERE id = p_sale_id;
+
+  -- Generate counter-movements to restore exact inventory without deleting history
+  FOR v_mov IN
+    SELECT product_id, location_id, quantity_delta
+    FROM public.inventory_movements
+    WHERE user_id = p_user_id
+      AND reference_type = 'SALE'
+      AND reference_id = p_sale_id
+      AND movement_type IN ('SALE_OUT', 'BUNDLE_OUT')
+  LOOP
+    INSERT INTO public.inventory_movements (
+      user_id, product_id, location_id, movement_type,
+      quantity_delta, reference_type, reference_id, approval_id, notes
+    )
+    VALUES (
+      p_user_id, v_mov.product_id, v_mov.location_id, 'REVERSAL',
+      -v_mov.quantity_delta, 'SALE_REVERSAL', p_sale_id, p_approval_id,
+      'Reversal of order ' || v_sale.order_number || ': ' || COALESCE(p_reason, '')
+    );
+    v_restored_count := v_restored_count + 1;
+  END LOOP;
+
+  IF p_approval_id IS NOT NULL THEN
+    UPDATE public.approvals
+    SET status = 'EXECUTED', executed_at = now()
+    WHERE id = p_approval_id AND user_id = p_user_id;
+  END IF;
+
+  INSERT INTO public.audit_logs (
+    user_id, actor_type, actor_id, action, entity_table, entity_id,
+    before_state, after_state, approval_id
+  )
+  VALUES (
+    p_user_id, 'USER', p_user_id::TEXT, 'REVERSE_SALE_ATOMIC', 'sales', p_sale_id,
+    jsonb_build_object('status', v_sale.status, 'total_amount', v_sale.total_amount),
+    jsonb_build_object('status', 'REVERSED', 'reason', p_reason, 'restored_movements', v_restored_count),
+    p_approval_id
+  );
+
+  RETURN jsonb_build_object(
+    'sale_id', p_sale_id,
+    'order_number', v_sale.order_number,
+    'status', 'REVERSED',
+    'restored_movements', v_restored_count
+  );
+END;
+$$;
